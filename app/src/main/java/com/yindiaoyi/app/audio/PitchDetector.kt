@@ -4,17 +4,18 @@ import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
- * YIN 基频检测。输入 2048 个 16bit 采样，输出频率与置信度。
- * 检测范围约 60Hz - 1200Hz，覆盖 A2 - C6。
+ * YIN 基频检测。输入至少 3072 个 16bit 采样，使用 2048 点分析窗口，
+ * 相比短窗口更能抵抗低音区的倍频错误与噪声抖动。
+ * 检测范围约 98Hz - 1225Hz，覆盖 A2 - C6。
  */
 class PitchDetector(private val sampleRate: Int = 44100) {
 
     data class Result(val frequency: Float, val confidence: Float)
 
-    private val window = 1024
+    private val window = 2048
     private val tauMin = 36
-    private val tauMax = 750
-    private val samples = FloatArray(2048)
+    private val tauMax = 450
+    private val samples = FloatArray(4096)
     private val difference = FloatArray(tauMax + 1)
     private val normalized = FloatArray(tauMax + 1)
 

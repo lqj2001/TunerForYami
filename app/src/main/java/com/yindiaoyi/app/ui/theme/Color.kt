@@ -21,3 +21,10 @@ val DarkSurface = Color(0xFF26221E)
 val DarkSurfaceVariant = Color(0xFF332E28)
 val DarkInk = Color(0xFFF2E9D8)
 val DarkInkSoft = Color(0xFFC9BFA9)
+
+// 测音卷帘配色（取自参考稿）：白键行浅奶油、黑键行暖奶油
+val RollLaneLight = Color(0xFFFFFCF7)
+val RollLaneDeep = Color(0xFFFFF5E1)
+val RollAxisTop = Color(0xFFDAFDE5)
+val RollAxisBottom = Color(0xFFE1F4FA)
+val RollAxisKey = Color(0xFF4A494E)

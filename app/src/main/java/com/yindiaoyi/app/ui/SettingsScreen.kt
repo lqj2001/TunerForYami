@@ -144,7 +144,7 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "钢琴音色：Salamander Grand Piano（CC BY 3.0），Alexander Holm 录制。",
+                    text = "钢琴音色：FluidR3 Grand Piano（CC BY 3.0），经 MIDI.js Soundfonts 发布。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

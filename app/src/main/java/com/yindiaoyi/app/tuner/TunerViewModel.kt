@@ -24,9 +24,11 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlinx.coroutines.Job
@@ -48,7 +50,7 @@ class TunerViewModel(
 
     private val detector = PitchDetector(SAMPLE_RATE)
     private val previewEngine = PianoEngine(application, a4Provider = { settings.a4 })
-    private val recentFrequencies = ArrayDeque<Float>()
+    private val pitchFilter = PitchSmoother()
     private val stabilityWindow = ArrayDeque<Float>()
     private val blocks = mutableListOf<NoteBlock>()
     private val recordBuffer = ByteArray(HOP * 2)
@@ -86,8 +88,8 @@ class TunerViewModel(
     private var segmentStartMs = 0L
     private var segmentLastMs = 0L
     private var segmentMidi = 0
-    private var segmentLow = 0f
-    private var segmentHigh = 0f
+    private var envLow = 0f
+    private var envHigh = 0f
     private var segmentCentsSum = 0f
     private var segmentFrames = 0
 
@@ -183,10 +185,12 @@ class TunerViewModel(
         accumulatedMs = 0L
         startRealtime = 0L
         blocks.clear()
-        recentFrequencies.clear()
+        pitchFilter.reset()
         stabilityWindow.clear()
         segmentActive = false
         segmentFrames = 0
+        envLow = 0f
+        envHigh = 0f
         practiceHoldMs = 0f
         lastPitchMs = 0L
         _state.value = TunerUiState()
@@ -509,7 +513,7 @@ class TunerViewModel(
 
     private fun readLoop(record: AudioRecord) {
         val hop = HOP
-        val ring = ShortArray(hop * 2)
+        val ring = ShortArray(hop * 3)
         val chunk = ShortArray(hop)
         var filled = 0
         try {
@@ -528,9 +532,15 @@ class TunerViewModel(
                     settings.sensitivity.yinThreshold
                 )
                 val now = currentMs()
-                if (result != null) {
-                    val frequency = smooth(result.frequency)
-                    val midiFloat = Notes.frequencyToMidi(frequency.toDouble(), settings.a4)
+                // 置信度不足的帧不参与计算，避免噪声把曲线带偏
+                if (result != null && result.confidence >= MIN_CONFIDENCE) {
+                    val rawMidi = Notes.frequencyToMidi(
+                        result.frequency.toDouble(),
+                        settings.a4
+                    )
+                    val midiFloat = pitchFilter.filter(rawMidi, now)
+                    val frequency = (settings.a4 *
+                        2.0.pow(((midiFloat - 69f) / 12f).toDouble())).toFloat()
                     if (midiFloat < Notes.MIN_MIDI - 0.5f || midiFloat > Notes.MAX_MIDI + 0.5f) {
                         onOutOfRange(now)
                     } else {
@@ -557,15 +567,6 @@ class TunerViewModel(
         }
         runCatching { stream.write(recordBuffer, 0, read * 2) }
             .onSuccess { recordingBytes += read * 2 }
-    }
-
-    private fun smooth(frequency: Float): Float {
-        recentFrequencies.addLast(frequency)
-        while (recentFrequencies.size > SMOOTH_WINDOW) {
-            recentFrequencies.removeFirst()
-        }
-        val sorted = recentFrequencies.sorted()
-        return sorted[sorted.size / 2]
     }
 
     private fun updateStability(midiFloat: Float): Stability {
@@ -596,8 +597,7 @@ class TunerViewModel(
             closeSegment()
             startSegment(nowMs, nearest, midiFloat)
         } else {
-            segmentLow = min(segmentLow, midiFloat)
-            segmentHigh = max(segmentHigh, midiFloat)
+            trackEnvelope(midiFloat)
             segmentLastMs = nowMs
             segmentCentsSum += (midiFloat - segmentMidi) * 100f
             segmentFrames++
@@ -659,8 +659,8 @@ class TunerViewModel(
                 active = ActiveNote(
                     startSec = segmentStartMs / 1000f,
                     midi = segmentMidi,
-                    lowMidi = segmentLow,
-                    highMidi = segmentHigh,
+                    lowMidi = envLow,
+                    highMidi = envHigh,
                     cents = deviation
                 ),
                 signal = true,
@@ -688,7 +688,7 @@ class TunerViewModel(
         }
         if (segmentActive && nowMs - segmentLastMs > SILENCE_MS) {
             closeSegment()
-            recentFrequencies.clear()
+            pitchFilter.reset()
             stabilityWindow.clear()
         }
         if (segmentActive || _state.value.signal) {
@@ -701,7 +701,7 @@ class TunerViewModel(
     private fun onOutOfRange(nowMs: Long) {
         if (segmentActive && nowMs - segmentLastMs > SILENCE_MS) {
             closeSegment()
-            recentFrequencies.clear()
+            pitchFilter.reset()
             stabilityWindow.clear()
         }
         _state.update {
@@ -714,10 +714,29 @@ class TunerViewModel(
         segmentStartMs = nowMs
         segmentLastMs = nowMs
         segmentMidi = midi
-        segmentLow = midiFloat
-        segmentHigh = midiFloat
+        envLow = midiFloat
+        envHigh = midiFloat
         segmentCentsSum = (midiFloat - midi) * 100f
         segmentFrames = 1
+    }
+
+    /**
+     * 音块上下边界使用包络跟随：向外扩展即时生效，向内收缩缓慢回落，
+     * 这样单帧离群值不会把音块瞬间拉高，也不会一直保持异常高度。
+     */
+    private fun trackEnvelope(midiFloat: Float) {
+        envLow = if (midiFloat < envLow) {
+            midiFloat
+        } else {
+            envLow + (midiFloat - envLow) * ENV_RELEASE
+        }
+        envHigh = if (midiFloat > envHigh) {
+            midiFloat
+        } else {
+            envHigh + (midiFloat - envHigh) * ENV_RELEASE
+        }
+        envLow = max(envLow, midiFloat - ENV_MAX_HALF)
+        envHigh = min(envHigh, midiFloat + ENV_MAX_HALF)
     }
 
     private fun closeSegment() {
@@ -729,8 +748,8 @@ class TunerViewModel(
                     startSec = segmentStartMs / 1000f,
                     endSec = segmentLastMs / 1000f,
                     midi = segmentMidi,
-                    lowMidi = segmentLow,
-                    highMidi = segmentHigh,
+                    lowMidi = envLow,
+                    highMidi = envHigh,
                     avgCents = if (segmentFrames > 0) segmentCentsSum / segmentFrames else 0f
                 )
             )
@@ -745,8 +764,10 @@ class TunerViewModel(
     private companion object {
         const val SAMPLE_RATE = 44100
         const val HOP = 1024
-        const val SMOOTH_WINDOW = 5
         const val STABILITY_WINDOW = 12
+        const val MIN_CONFIDENCE = 0.45f
+        const val ENV_RELEASE = 0.06f
+        const val ENV_MAX_HALF = 0.35f
         const val SILENCE_MS = 180L
         const val MIN_BLOCK_MS = 300L
         const val MAX_BLOCKS = 512
@@ -764,5 +785,74 @@ class TunerViewModelFactory(
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         return TunerViewModel(application, settings) as T
+    }
+}
+
+/**
+ * One-Euro 自适应音高滤波，单位为半音。
+ *
+ * 音高平稳时使用较低截止频率压制抖动；音高变化越快，截止频率越高，
+ * 从而在"稳定显示"与"快速跟随换音"之间自动取得平衡。
+ */
+private class PitchSmoother(
+    private val minCutoff: Float = 0.45f,
+    private val beta: Float = 0.18f,
+    private val derivativeCutoff: Float = 1f
+) {
+    private var initialized = false
+    private var value = 0f
+    private var derivative = 0f
+    private var lastMs = 0L
+    private val recentRaw = ArrayDeque<Float>(MEDIAN_SIZE)
+
+    fun reset() {
+        initialized = false
+        value = 0f
+        derivative = 0f
+        lastMs = 0L
+        recentRaw.clear()
+    }
+
+    fun filter(input: Float, nowMs: Long): Float {
+        if (recentRaw.size == MEDIAN_SIZE) recentRaw.removeFirst()
+        recentRaw.addLast(input)
+        // 先做 3 帧中值预筛，单帧倍频错误或毛刺会被直接剔除
+        val stable = if (recentRaw.size == MEDIAN_SIZE) {
+            recentRaw.sorted()[MEDIAN_SIZE / 2]
+        } else {
+            input
+        }
+
+        if (!initialized) {
+            initialized = true
+            value = stable
+            lastMs = nowMs
+            return stable
+        }
+        val dt = ((nowMs - lastMs).coerceIn(1L, 120L)) / 1000f
+        lastMs = nowMs
+        val rawDerivative = (stable - value) / dt
+        derivative += alpha(derivativeCutoff, dt) * (rawDerivative - derivative)
+
+        // 明显换音时直接跟随，避免曲线缓慢滑向新音高
+        if (abs(stable - value) > JUMP_SEMITONES) {
+            value = stable
+            derivative = 0f
+            return stable
+        }
+
+        val cutoff = minCutoff + beta * abs(derivative)
+        value += alpha(cutoff, dt) * (stable - value)
+        return value
+    }
+
+    private fun alpha(cutoff: Float, dt: Float): Float {
+        val tau = 1f / (2f * PI.toFloat() * cutoff)
+        return 1f / (1f + tau / dt)
+    }
+
+    private companion object {
+        const val MEDIAN_SIZE = 3
+        const val JUMP_SEMITONES = 1.2f
     }
 }

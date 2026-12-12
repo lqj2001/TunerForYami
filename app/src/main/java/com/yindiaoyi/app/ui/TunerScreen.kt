@@ -210,7 +210,6 @@ fun TunerScreen(
             when (state.scoreView) {
                 ScoreView.NUMBERED -> PitchRoll(
                     state = state,
-                    naming = settings.naming,
                     lockRange = state.lockRange,
                     onPitchClick = viewModel::playReference,
                     modifier = Modifier.fillMaxSize()
